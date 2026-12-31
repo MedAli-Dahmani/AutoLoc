@@ -3,7 +3,10 @@ package tn.esprit.autoloc.repository;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
+
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import tn.esprit.autoloc.domain.CategorieVehicule;
@@ -30,4 +33,9 @@ public interface IVehiculeRepository extends JpaRepository<Vehicule, Long> {
                                         @Param("categorie") CategorieVehicule categorie,
                                         @Param("dateDebut") LocalDate dateDebut,
                                         @Param("dateFin") LocalDate dateFin);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select v from Vehicule v where v.idVehicule = :id")
+    Optional<Vehicule> trouverPourReservation(@Param("id") Long id);
+
 }

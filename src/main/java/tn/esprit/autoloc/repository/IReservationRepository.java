@@ -6,6 +6,7 @@ import java.util.Optional;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import tn.esprit.autoloc.domain.Reservation;
 import tn.esprit.autoloc.domain.StatutReservation;
 import tn.esprit.autoloc.web.dto.ClientReservationsDTO;
@@ -32,4 +33,22 @@ public interface IReservationRepository extends JpaRepository<Reservation, Long>
             + "GROUP BY c.idClient, c.nom, c.prenom "
             + "ORDER BY COUNT(r) DESC")
     List<ClientReservationsDTO> topClientsParReservations(Pageable pageable);
+
+    @Query("""
+    select count(r)
+    from Reservation r
+    where r.vehicule.idVehicule = :idVehicule
+      and r.statut = :statut
+      and r.dateDebut <= :fin
+      and r.dateFin >= :debut
+      and (:idExclu is null or r.idReservation <> :idExclu)
+    """)
+    long compterChevauchements(
+            @Param("idVehicule") Long idVehicule,
+            @Param("statut") StatutReservation statut,
+            @Param("debut") LocalDate debut,
+            @Param("fin") LocalDate fin,
+            @Param("idExclu") Long idExclu);
+
+
 }

@@ -4,12 +4,19 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+
 import tn.esprit.autoloc.domain.Client;
 import tn.esprit.autoloc.domain.Contrat;
 import tn.esprit.autoloc.domain.Reservation;
+import tn.esprit.autoloc.domain.StatutReservation;
+import tn.esprit.autoloc.domain.StatutVehicule;
 import tn.esprit.autoloc.domain.Vehicule;
 import tn.esprit.autoloc.exception.ResourceNotFoundException;
 import tn.esprit.autoloc.mapper.ReservationMapper;
@@ -32,11 +39,15 @@ public class ReservationServiceImpl implements IReservationService {
     private final ReservationMapper reservationMapper;
 
     @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ReservationResponseDTO create(ReservationRequestDTO dto) {
         verifierDates(dto.getDateDebut(), dto.getDateFin());
+
         Reservation reservation = reservationMapper.toEntity(dto);
         reservation.setClient(getClient(dto.getIdClient()));
         reservation.setVehicule(getVehicule(dto.getIdVehicule()));
+
+        verifierDisponibilite(reservation);
         return reservationMapper.toDto(reservationRepository.save(reservation));
     }
 
@@ -47,16 +58,26 @@ public class ReservationServiceImpl implements IReservationService {
 
     @Override
     public List<ReservationResponseDTO> findAll() {
-        return reservationRepository.findAll().stream().map(reservationMapper::toDto).toList();
+        return reservationRepository.findAll()
+                .stream()
+                .map(reservationMapper::toDto)
+                .toList();
     }
 
     @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ReservationResponseDTO update(Long id, ReservationRequestDTO dto) {
         verifierDates(dto.getDateDebut(), dto.getDateFin());
+
         Reservation existant = getReservation(id);
+        Vehicule vehicule = getVehicule(dto.getIdVehicule());
+        Client client = getClient(dto.getIdClient());
+
         reservationMapper.updateEntity(existant, dto);
-        existant.setClient(getClient(dto.getIdClient()));
-        existant.setVehicule(getVehicule(dto.getIdVehicule()));
+        existant.setClient(client);
+        existant.setVehicule(vehicule);
+
+        verifierDisponibilite(existant);
         return reservationMapper.toDto(reservationRepository.save(existant));
     }
 
@@ -68,56 +89,94 @@ public class ReservationServiceImpl implements IReservationService {
         reservationRepository.deleteById(id);
     }
 
-    // ================= Atelier 7 : affectations =================
-
-    // ManyToOne Reservation -> Client : Reservation est le côté propriétaire (clé client_id_client)
     @Override
     @Transactional
-    public ReservationResponseDTO affecterReservationAClient(Long idReservation, String nom, String prenom) {
+    public ReservationResponseDTO affecterReservationAClient(
+            Long idReservation, String nom, String prenom) {
+
         Reservation reservation = getReservation(idReservation);
         Client client = clientRepository.findFirstByNomAndPrenom(nom, prenom)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Aucun client nommé " + prenom + " " + nom));
-        // affectation sur le côté propriétaire
+
         reservation.setClient(client);
         return reservationMapper.toDto(reservationRepository.save(reservation));
     }
 
-    // OneToOne Reservation -> Contrat : Reservation est le côté propriétaire (clé contrat_id_contrat)
-    // @Transactional : si une étape échoue, ni le contrat ni la réservation ne sont enregistrés
     @Override
-    @Transactional
-    public ReservationResponseDTO creerReservationEtContratAssocie(ReservationWithContratRequestDTO requestDTO) {
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public ReservationResponseDTO creerReservationEtContratAssocie(
+            ReservationWithContratRequestDTO requestDTO) {
+
         verifierDates(requestDTO.getDateDebut(), requestDTO.getDateFin());
+
         Client client = getClient(requestDTO.getIdClient());
         Vehicule vehicule = getVehicule(requestDTO.getIdVehicule());
 
-        // 1. le contrat (enfant) : pas de cascade depuis Reservation, on l'enregistre d'abord
-        Contrat contrat = new Contrat();
-        contrat.setDateSignature(requestDTO.getDateSignature());
-        contrat.setValide(requestDTO.isValide());
-        contrat.setMontantTotal(calculerMontant(vehicule, requestDTO.getDateDebut(), requestDTO.getDateFin()));
-        contrat = contratRepository.save(contrat);
-
-        // 2. la réservation (parent) : on lui affecte le client, le véhicule et le contrat
         Reservation reservation = reservationMapper.toEntity(requestDTO);
         reservation.setClient(client);
         reservation.setVehicule(vehicule);
-        reservation.setContrat(contrat);
+        verifierDisponibilite(reservation);
+
+        Contrat contrat = new Contrat();
+        contrat.setDateSignature(requestDTO.getDateSignature());
+        contrat.setValide(requestDTO.isValide());
+        contrat.setMontantTotal(calculerMontant(
+                vehicule, requestDTO.getDateDebut(), requestDTO.getDateFin()));
+
+        reservation.setContrat(contratRepository.save(contrat));
         return reservationMapper.toDto(reservationRepository.save(reservation));
     }
 
-    // ================= méthodes utilitaires =================
+    @Override
+    public List<ReservationResponseDTO> findByClientVehiculeEtPeriode(
+            Long idClient, Long idVehicule, LocalDate debut, LocalDate fin) {
 
-    // montant = tarif journalier x nombre de jours (au moins 1 jour)
-    private BigDecimal calculerMontant(Vehicule vehicule, LocalDate dateDebut, LocalDate dateFin) {
+        verifierDates(debut, fin);
+        return reservationRepository
+                .findByClientIdClientAndVehiculeIdVehiculeAndDateFinBetweenOrderByDateFinDesc(
+                        idClient, idVehicule, debut, fin)
+                .stream()
+                .map(reservationMapper::toDto)
+                .toList();
+    }
+
+    private void verifierDisponibilite(Reservation reservation) {
+        if (reservation.getStatut() != StatutReservation.CONFIRMEE) {
+            return;
+        }
+
+        Vehicule vehicule = reservation.getVehicule();
+        if (vehicule.getStatut() == StatutVehicule.MAINTENANCE) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT, "Ce véhicule est en maintenance");
+        }
+
+        long conflits = reservationRepository.compterChevauchements(
+                vehicule.getIdVehicule(),
+                StatutReservation.CONFIRMEE,
+                reservation.getDateDebut(),
+                reservation.getDateFin(),
+                reservation.getIdReservation());
+
+        if (conflits > 0) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    "Ce véhicule est déjà réservé sur cette période");
+        }
+    }
+
+    private BigDecimal calculerMontant(
+            Vehicule vehicule, LocalDate dateDebut, LocalDate dateFin) {
+
         long nbJours = Math.max(1, ChronoUnit.DAYS.between(dateDebut, dateFin));
         return vehicule.getTarifJournalier().multiply(BigDecimal.valueOf(nbJours));
     }
 
     private void verifierDates(LocalDate dateDebut, LocalDate dateFin) {
         if (dateFin.isBefore(dateDebut)) {
-            throw new IllegalArgumentException("La date de fin ne peut pas précéder la date de début");
+            throw new IllegalArgumentException(
+                    "La date de fin ne peut pas précéder la date de début");
         }
     }
 
@@ -132,18 +191,7 @@ public class ReservationServiceImpl implements IReservationService {
     }
 
     private Vehicule getVehicule(Long idVehicule) {
-        return vehiculeRepository.findById(idVehicule)
+        return vehiculeRepository.trouverPourReservation(idVehicule)
                 .orElseThrow(() -> new ResourceNotFoundException("Vehicule", idVehicule));
-    }
-
-    // ================= Atelier 8 : requêtes =================
-
-    @Override
-    public List<ReservationResponseDTO> findByClientVehiculeEtPeriode(Long idClient, Long idVehicule,
-                                                                      LocalDate debut, LocalDate fin) {
-        verifierDates(debut, fin);
-        return reservationRepository
-                .findByClientIdClientAndVehiculeIdVehiculeAndDateFinBetweenOrderByDateFinDesc(idClient, idVehicule, debut, fin)
-                .stream().map(reservationMapper::toDto).toList();
     }
 }
